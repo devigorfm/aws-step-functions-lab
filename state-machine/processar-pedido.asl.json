@@ -1,0 +1,161 @@
+{
+  "Comment": "Workflow de processamento de pedidos de e-commerce - Desafio DIO AWS Step Functions",
+  "StartAt": "ValidarPedido",
+  "States": {
+    "ValidarPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:us-east-1:123456789012:function:ValidarPedido",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "valido.$": "$.Payload.valido",
+        "motivo.$": "$.Payload.motivo"
+      },
+      "ResultPath": "$.validacao",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "PedidoValido?"
+    },
+    "PedidoValido?": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validacao.valido",
+          "BooleanEquals": true,
+          "Next": "ProcessarPedido"
+        }
+      ],
+      "Default": "NotificarFalha"
+    },
+    "ProcessarPedido": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "ProcessarPagamento",
+          "States": {
+            "ProcessarPagamento": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "arn:aws:lambda:us-east-1:123456789012:function:ProcessarPagamento",
+                "Payload": {
+                  "pedidoId.$": "$.pedidoId",
+                  "valorTotal.$": "$.valorTotal"
+                }
+              },
+              "ResultSelector": {
+                "pagamentoId.$": "$.Payload.pagamentoId"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ReservarEstoque",
+          "States": {
+            "ReservarEstoque": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "arn:aws:lambda:us-east-1:123456789012:function:ReservarEstoque",
+                "Payload": {
+                  "pedidoId.$": "$.pedidoId",
+                  "itens.$": "$.itens"
+                }
+              },
+              "ResultSelector": {
+                "reservaId.$": "$.Payload.reservaId"
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.processamento",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "SalvarPedido"
+    },
+    "SalvarPedido": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "Pedidos",
+        "Item": {
+          "pedidoId": { "S.$": "$.pedidoId" },
+          "clienteId": { "S.$": "$.clienteId" },
+          "pagamentoId": { "S.$": "$.processamento[0].pagamentoId" },
+          "reservaId": { "S.$": "$.processamento[1].reservaId" },
+          "status": { "S": "CONFIRMADO" }
+        }
+      },
+      "ResultPath": null,
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.erro",
+          "Next": "NotificarFalha"
+        }
+      ],
+      "Next": "NotificarCliente"
+    },
+    "NotificarCliente": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:123456789012:notificacoes-pedidos",
+        "Subject": "Pedido confirmado",
+        "Message.$": "States.Format('Seu pedido {} foi confirmado com sucesso!', $.pedidoId)"
+      },
+      "ResultPath": null,
+      "Next": "Sucesso"
+    },
+    "Sucesso": {
+      "Type": "Succeed"
+    },
+    "NotificarFalha": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:us-east-1:123456789012:notificacoes-pedidos",
+        "Subject": "Falha no pedido",
+        "Message.$": "States.Format('Nao foi possivel processar o pedido {}.', $.pedidoId)"
+      },
+      "ResultPath": null,
+      "Next": "Falha"
+    },
+    "Falha": {
+      "Type": "Fail",
+      "Error": "PedidoNaoProcessado",
+      "Cause": "O pedido falhou na validacao ou em uma das etapas de processamento."
+    }
+  }
+}
